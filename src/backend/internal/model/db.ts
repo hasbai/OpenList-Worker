@@ -6,6 +6,7 @@ import {
   isSealedCiphertext,
   type FieldCipher,
 } from "../../pkg/crypto"
+import { errorDetailsForLog } from "../../pkg/errs"
 import {
   generateSecret,
   readPersistedSecret,
@@ -1142,7 +1143,7 @@ export function setEnvCtx(env: any) {
  * 回取。拿不到时返回 null（非 Workers 运行时 / 单元测试），由调用方决定回退。
  */
 export function getEnvCtx(): any | null {
-  return globalEnvCtx || null
+  return getDbRequestScope?.()?.env ?? globalEnvCtx ?? null
 }
 
 // 已知的旧默认值 → 当前默认值迁移表。
@@ -1299,19 +1300,24 @@ const ensureDefaultMetas = (db: any) => {
  *  1. in-flight de-duplication — concurrent callers share one KV read.
  *  2. short-TTL memoization — sequential calls within a request reuse it.
  *
- * Trade-off worth knowing: on Workers `env` is shared across requests within
- * an isolate, so a cache hung directly on it would never expire.
- * AsyncLocalStorage would give exact per-request scope but is unavailable on
- * EdgeOne/ESA/Vercel (nodejs_compat is only declared in wrangler.toml). A 1s
- * TTL is the portable middle ground — worst case a concurrent isolate sees
- * config up to 1s stale, and saveDb() refreshes the cache on every write.
- *
- * TODO: threading `db` down from the handler gives exact per-request scope,
- * but touches all ~83 call sites.
+ * Workers scope pending reads to the request that owns the I/O. Completed
+ * snapshots can still use the isolate's short TTL, and saveDb refreshes them.
  */
 const DB_CACHE_TTL_MS = 1000
 const dbCache = new WeakMap<object, { ts: number; db: any }>()
 const dbInflight = new WeakMap<object, Promise<any>>()
+type DbRequestScope = {
+  env?: object
+  rayId: string | null
+  pendingReads?: WeakMap<object, Promise<any>>
+}
+let getDbRequestScope: (() => DbRequestScope | undefined) | undefined
+
+export function setDbRequestScopeReader(
+  read: () => DbRequestScope | undefined,
+) {
+  getDbRequestScope = read
+}
 
 /**
  * 存储后端解析入口。默认直接委托给 store/backend 的 getStoreBackend；
@@ -1388,7 +1394,7 @@ export const __setStoreBackendLoaderForTest = (
  * `globalEnvCtx` 本身，saveDb 刷新缓存时用同一个键，天然对称。
  */
 const resolveNoArgKey = (): object | null => {
-  const ctx = globalEnvCtx
+  const ctx = getEnvCtx()
   return ctx && typeof ctx === "object" ? ctx : null
 }
 
@@ -1401,16 +1407,20 @@ const loadDb = async (envCtx?: any) => {
   // 注意：envCtx 可能为空（如 resolvePath 等内部调用 getDb() 不传 env）。
   // 此时必须回退到请求级 globalEnvCtx，否则 readDriver 读不到 DB_DRIVER、
   // getD1 读不到 DB binding，会错误回退到 json 后端读到旧的 KV 数据。
-  const activeEnv = envCtx || globalEnvCtx
+  const activeEnv = envCtx || getEnvCtx()
   // 解析器可被测试注入（__setStoreBackendLoaderForTest），故用 let + 可空：
   // 解析动作必须在 try 内 —— 配置类错误（驱动缺失、驱动 × 格式非法）要与
   // 读取错误走同一条降级路径，否则它会以「未捕获异常」的形式抛出，
   // 让 /init/setup 只给前端一个没有原因的裸 500。
   let backend: Awaited<ReturnType<typeof storeBackendLoader>> | null = null
+  let phase = "resolve-backend"
+  const started = Date.now()
   try {
     backend = await storeBackendLoader(activeEnv)
+    phase = "load-snapshot"
     const persisted = await backend.load(activeEnv)
     if (persisted) {
+      phase = "decode-snapshot"
       // 只在数据里确实存在密文时才构造解密器（才需要解析密钥）：
       //   - DB_CIPHER=none（默认）且历史数据全为明文 → 完全不需要密钥，
       //     省掉一次持久化读取，也不会误报「缺少加密密钥」；
@@ -1463,10 +1473,14 @@ const loadDb = async (envCtx?: any) => {
     dbLastLoadError = null
   } catch (err: any) {
     // 读取失败绝不能静默回退到默认库并落盘——这正是「数据库被清空」的根因。
-    console.error(
-      `[DB] Error reading config from ${backend?.name ?? "storage"}:`,
-      err?.message || err,
-    )
+    console.error({
+      event: "database_read_failed",
+      backend: backend?.name ?? "storage",
+      phase,
+      elapsedMs: Date.now() - started,
+      rayId: getDbRequestScope?.()?.rayId,
+      error: errorDetailsForLog(err),
+    })
     dbLastLoadError = String(err?.message || err)
     dbTrusted = false
   }
@@ -1509,7 +1523,11 @@ export const getDb = async (envCtx?: any, options?: { fresh?: boolean }) => {
   if (!cacheKey) return loadDb(envCtx)
 
   // 1) Concurrent de-duplication: concurrent callers share a single KV read.
-  const pending = dbInflight.get(cacheKey)
+  const scope = getDbRequestScope?.()
+  const pendingReads = scope
+    ? (scope.pendingReads ??= new WeakMap())
+    : dbInflight
+  const pending = pendingReads.get(cacheKey)
   if (pending) return pending
 
   // 2) Short-TTL memoization: sequential calls in one request reuse the result.
@@ -1520,13 +1538,15 @@ export const getDb = async (envCtx?: any, options?: { fresh?: boolean }) => {
 
   const promise = loadDb(envCtx)
     .then((db) => {
-      dbCache.set(cacheKey, { ts: Date.now(), db })
+      if (dbCache.get(cacheKey) === hit && !dbLastLoadError) {
+        dbCache.set(cacheKey, { ts: Date.now(), db })
+      }
       return db
     })
     .finally(() => {
-      dbInflight.delete(cacheKey)
+      pendingReads.delete(cacheKey)
     })
-  dbInflight.set(cacheKey, promise)
+  pendingReads.set(cacheKey, promise)
   return promise
 }
 

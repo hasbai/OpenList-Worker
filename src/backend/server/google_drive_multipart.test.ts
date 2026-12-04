@@ -54,7 +54,10 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
           disabled: false,
           addition: JSON.stringify({
             refresh_token: "test",
-            use_online_api: false,
+            use_online_api: true,
+            client_id: "test-client",
+            client_secret: "test-secret",
+            api_url_address: "https://example.test/relay",
           }),
         },
         {
@@ -84,11 +87,17 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   let starts = 0
   let googleOffset = 0
   let googleSize = size
+  const oauthCalls: string[] = []
   const ranges: string[] = []
   const destinations: Array<{ parent: string; mimeType: string | null }> = []
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === "https://oauth2.googleapis.com/token") {
+      oauthCalls.push(url)
       return Response.json({ access_token: "test", expires_in: 3600 })
+    }
+    if (url.includes("refresh_ui=")) {
+      oauthCalls.push(new URL(url).hostname)
+      return new Response(null, { status: 404 })
     }
     const headers = new Headers(init.headers)
     if (init.method === "POST") {
@@ -176,6 +185,8 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   const id = first.data.upload_id
   assert.equal(destinations[0].mimeType, "application/json")
   assert.equal(first.data.chunk_size, chunkSize)
+  assert.equal(first.data.max_concurrency, 1)
+  assert.deepEqual(oauthCalls, ["https://oauth2.googleapis.com/token"])
   assert.ok(!JSON.stringify(first).includes(sessionUrl))
   assert.equal(await getGoogleDriveUpload(env, id, 42), undefined)
   assert.match((await getGoogleDriveUpload(env, id, 0))!.url, /^enc:v2:/)
@@ -202,6 +213,7 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   env = { ...env, DB: binding(), DB_CIPHER: "none" }
   const resumed = await init()
   assert.equal(resumed.data.resumed, true)
+  assert.equal(resumed.data.max_concurrency, 1)
   assert.equal(resumed.data.upload_id, id)
   assert.equal(starts, 1)
   assert.equal((await chunk(0, chunkSize)).data.frontier, 1)

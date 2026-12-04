@@ -67,3 +67,31 @@ export function safeErrorMessage(
   }
   return s
 }
+
+/** Keep diagnostic context without logging request URLs, credentials or stacks. */
+export function errorDetailsForLog(error: unknown) {
+  const redact = (value: string) =>
+    value
+      .split("\n", 1)[0]
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, "[url]")
+      .replace(
+        /(["']?(?:[\w-]*(?:token|secret|password|passwd|pwd|authorization)|api[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|(?:Bearer\s+)?[^\s,;&]+)/gi,
+        "$1[redacted]",
+      )
+      .slice(0, 400)
+
+  const describe = (value: unknown) => {
+    const err = value instanceof Error ? value : undefined
+    return {
+      name: err?.name ?? "Error",
+      message: redact(err?.message ?? String(value)),
+    }
+  }
+  return {
+    ...describe(error),
+    cause:
+      error instanceof Error && error.cause !== undefined
+        ? describe(error.cause)
+        : undefined,
+  }
+}

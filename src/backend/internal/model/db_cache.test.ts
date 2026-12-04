@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { test } from "node:test"
 
 /**
@@ -103,6 +104,26 @@ test("getDb: 并发无参调用合并为一次 load（in-flight 去重）", asyn
 
   assert.equal(stats.load, 1, "并发无参 getDb() 应合并为一次 load")
   for (const r of results) assert.equal(r, results[0])
+})
+
+test("getDb: Workers share pending reads only within the same request", async (t) => {
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  __setStoreBackendLoaderForTest(async () => backend)
+  const scope = new AsyncLocalStorage<{ env: object; rayId: string }>()
+  mod.setDbRequestScopeReader(() => scope.getStore())
+  t.after(() => mod.setDbRequestScopeReader(() => undefined))
+
+  const env = { DB_DRIVER: "counting" }
+  const read = (rayId: string) =>
+    scope.run({ env, rayId }, () => Promise.all([getDb(env), getDb()]))
+  const [first, second] = await Promise.all([read("first"), read("second")])
+
+  assert.equal(stats.load, 2)
+  assert.equal(first[0], first[1])
+  assert.equal(second[0], second[1])
+  await read("third")
+  assert.equal(stats.load, 2, "resolved snapshots can be reused across requests")
 })
 
 test("getDb: saveDb 后无参读取可观察到最新写入（写后读一致）", async () => {

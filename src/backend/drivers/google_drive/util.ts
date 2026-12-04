@@ -1,3 +1,4 @@
+import { errorDetailsForLog } from "../../pkg/errs"
 import {
   GoogleDriveAddition,
   GoogleFile,
@@ -37,24 +38,30 @@ export class GoogleDriveClient {
     }
   }
 
-  // ===================================================
-  // Token Refresh
-  // Two modes (matching Go source):
-  //   1. Online API relay: GET ?refresh_ui=...&driver_txt=googleui_go
-  //   2. Direct OAuth: POST client_id+client_secret to Google OAuth API
-  // ===================================================
   public async refreshAccessToken(): Promise<void> {
     const token = this.refreshTokenVal.trim()
     if (!token) return
 
-    // Strategy 1: Online API relay (GET + query params, same pattern as AliyundriveOpen)
-    const useOnlineApi = this.addition.use_online_api !== false
-    const onlineApis: string[] = []
-    if (useOnlineApi) {
-      if (this.addition.api_url_address?.trim()) {
-        onlineApis.push(this.addition.api_url_address.trim())
-      }
-      onlineApis.push(
+    const configuredId = this.addition.client_id?.trim()
+    const configuredSecret = this.addition.client_secret?.trim()
+    const clientId =
+      configuredId ||
+      "202264815644-2n82p2e49c7o6026u87j9e22v1n25c27.apps.googleusercontent.com"
+    const clientSecret = configuredSecret || "GOCSPX-4bH5Kx3s_89_j6j2x-2x3-8x"
+
+    // Tokens issued to an explicitly configured OAuth client should be refreshed
+    // with that client first. Keep relays as a fallback for existing mounts.
+    const directFirst = !!(configuredId && configuredSecret)
+    if (
+      directFirst &&
+      (await this.tryDirectOAuth(token, clientId, clientSecret))
+    ) {
+      return
+    }
+
+    if (this.addition.use_online_api !== false) {
+      const onlineApis = [
+        this.addition.api_url_address?.trim(),
         "https://api.oplist.org/google/token",
         "https://api.oplist.org/google/renewapi",
         "https://api.oplist.org/googledrive/token",
@@ -62,79 +69,17 @@ export class GoogleDriveClient {
         "https://api-sam.oplist.org/googledrive/token",
         "https://api.alist.nn.ci/google/token",
         "https://api.alist.nn.ci/googledrive/token",
-      )
-    }
-
-    for (const apiUrl of onlineApis) {
-      try {
-        const params = new URLSearchParams({
-          refresh_ui: token,
-          server_use: "true",
-          driver_txt: "googleui_go",
-        })
-        const res = await fetch(`${apiUrl}?${params.toString()}`, {
-          method: "GET",
-        })
-        if (!res.ok) {
-          throw new Error(`[Status ${res.status}]`)
-        }
-        const data: any = await res.json()
-        const newAccess: string =
-          data.access_token || data.data?.access_token || ""
-        const newRefresh: string =
-          data.refresh_token || data.data?.refresh_token || ""
-        if (!newAccess) {
-          const errMsg = data.text || data.error || "empty access_token"
-          throw new Error(errMsg)
-        }
-        this.accessToken = newAccess
-        if (newRefresh) this.refreshTokenVal = newRefresh
-        this.tokenExpiresAt =
-          Date.now() + (data.expires_in || 3600) * 1000 - 60000
-        return // Success
-      } catch (err: any) {
-        console.warn(
-          `[GoogleDrive] Online API '${apiUrl}' failed: ${err.message}`,
-        )
+      ]
+      for (const apiUrl of new Set(onlineApis)) {
+        if (apiUrl && (await this.tryOAuthRelay(apiUrl, token))) return
       }
     }
 
-    // Strategy 2: Direct OAuth (with fallback public client ID/secret)
-    const clientId =
-      (this.addition.client_id || "").trim() ||
-      "202264815644-2n82p2e49c7o6026u87j9e22v1n25c27.apps.googleusercontent.com"
-    const clientSecret =
-      (this.addition.client_secret || "").trim() ||
-      "GOCSPX-4bH5Kx3s_89_j6j2x-2x3-8x"
-
-    if (clientId && clientSecret) {
-      try {
-        const res = await fetch(GDRIVE_TOKEN_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            client_id: clientId,
-            client_secret: clientSecret,
-            refresh_token: token,
-            grant_type: "refresh_token",
-          }).toString(),
-        })
-        if (!res.ok) {
-          const text = await res.text().catch(() => "")
-          throw new Error(`[Status ${res.status}] ${text}`)
-        }
-        const data: any = await res.json()
-        if (!data.access_token) {
-          throw new Error(`Invalid OAuth response: ${JSON.stringify(data)}`)
-        }
-        this.accessToken = data.access_token
-        if (data.refresh_token) this.refreshTokenVal = data.refresh_token
-        this.tokenExpiresAt =
-          Date.now() + (data.expires_in || 3600) * 1000 - 60000
-        return // Success
-      } catch (err: any) {
-        console.warn(`[GoogleDrive] Direct OAuth failed: ${err.message}`)
-      }
+    if (
+      !directFirst &&
+      (await this.tryDirectOAuth(token, clientId, clientSecret))
+    ) {
+      return
     }
 
     throw new Error(
@@ -143,6 +88,84 @@ export class GoogleDriveClient {
         "2) api_url_address is accessible, " +
         "3) If using direct OAuth: client_id and client_secret are correct.",
     )
+  }
+
+  private async tryDirectOAuth(
+    token: string,
+    clientId: string,
+    clientSecret: string,
+  ): Promise<boolean> {
+    try {
+      const res = await fetch(GDRIVE_TOKEN_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: token,
+          grant_type: "refresh_token",
+        }).toString(),
+        signal: AbortSignal.timeout(8_000),
+      })
+      if (!res.ok) {
+        await res.body?.cancel()
+        throw new Error(`HTTP ${res.status}`)
+      }
+      this.acceptOAuthTokens(await res.json())
+      return true
+    } catch (error) {
+      console.warn({
+        event: "google_drive_oauth_failed",
+        strategy: "direct",
+        error: errorDetailsForLog(error),
+      })
+      return false
+    }
+  }
+
+  private async tryOAuthRelay(apiUrl: string, token: string): Promise<boolean> {
+    let host: string | undefined
+    try {
+      const url = new URL(apiUrl)
+      host = url.hostname
+      url.searchParams.set("refresh_ui", token)
+      url.searchParams.set("server_use", "true")
+      url.searchParams.set("driver_txt", "googleui_go")
+      const res = await fetch(url.toString(), {
+        method: "GET",
+        signal: AbortSignal.timeout(4_000),
+      })
+      if (!res.ok) {
+        await res.body?.cancel()
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const data: any = await res.json()
+      this.acceptOAuthTokens({
+        access_token: data.access_token || data.data?.access_token,
+        refresh_token: data.refresh_token || data.data?.refresh_token,
+        expires_in: data.expires_in,
+      })
+      return true
+    } catch (error) {
+      console.warn({
+        event: "google_drive_oauth_failed",
+        strategy: "relay",
+        host,
+        error: errorDetailsForLog(error),
+      })
+      return false
+    }
+  }
+
+  private acceptOAuthTokens(data: {
+    access_token?: string
+    refresh_token?: string
+    expires_in?: number
+  }): void {
+    if (!data.access_token) throw new Error("Missing OAuth access token")
+    this.accessToken = data.access_token
+    if (data.refresh_token) this.refreshTokenVal = data.refresh_token
+    this.tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1000 - 60_000
   }
 
   private async ensureToken(): Promise<void> {

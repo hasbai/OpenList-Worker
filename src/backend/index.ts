@@ -1,4 +1,6 @@
 import { Hono } from "hono"
+import { HTTPException } from "hono/http-exception"
+import { routePath } from "hono/route"
 import { setupRouter } from "./server/router"
 import { rawRouter } from "./server/raw"
 import {
@@ -13,8 +15,28 @@ import { setEnvCtx } from "./internal/model/db"
 import { embyRouter, subsonicRouter } from "./server/emby"
 import { getStoreConfigErrorDetail } from "./internal/model/store/backend"
 import { storageErrorSummary, uiStorageError } from "./server/storage-error"
+import { errorDetailsForLog } from "./pkg/errs"
 
 const app = new Hono()
+
+app.onError((error, c) => {
+  if (error instanceof HTTPException) return error.getResponse()
+  const rayId = c.req.header("cf-ray")
+  console.error({
+    event: "request_failed",
+    method: c.req.method,
+    route: routePath(c),
+    rayId,
+    error: errorDetailsForLog(error),
+  })
+  if (c.req.path.startsWith("/api/")) {
+    return c.json(
+      { code: 500, message: "Internal server error", data: null },
+      500,
+    )
+  }
+  return c.text("Internal Server Error", 500)
+})
 
 /**
  * 静态资源 / SPA 壳路径：这些请求不应被存储配置错误拦截，

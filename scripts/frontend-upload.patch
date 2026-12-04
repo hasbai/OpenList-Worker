@@ -1,0 +1,133 @@
+diff --git a/src/app/App.tsx b/src/app/App.tsx
+index 72e95c3..23eb01e 100644
+--- a/src/app/App.tsx
++++ b/src/app/App.tsx
+@@ -65,6 +65,24 @@ const MusicPlayer = lazy(() =>
+   })),
+ )
+
++async function readStartupState<T>(path: string): Promise<Resp<T>> {
++  let resp = (await r.get(path)) as Resp<T>
++  for (const delay of [300, 900]) {
++    if (resp.code !== undefined && ![500, 502, 503, 504].includes(resp.code)) {
++      break
++    }
++    if (
++      (resp.data as { error?: string } | undefined)?.error ===
++      "STORAGE_CONFIG_ERROR"
++    ) {
++      break
++    }
++    await new Promise((resolve) => setTimeout(resolve, delay))
++    resp = (await r.get(path)) as Resp<T>
++  }
++  return resp
++}
++
+ const App: Component = () => {
+   const { colorMode } = useColorMode()
+   const t = useT()
+@@ -89,9 +107,8 @@ const App: Component = () => {
+   const [loading, data] = useLoading(() =>
+     Promise.all([
+       (async () => {
+-        const resp = (await r.get("/public/settings")) as Resp<
+-          Record<string, string>
+-        >
++        const resp =
++          await readStartupState<Record<string, string>>("/public/settings")
+         handleRespWithoutAuthAndNotify(
+           resp,
+           (data) => {
+@@ -123,7 +140,7 @@ const App: Component = () => {
+       })(),
+       (async () => {
+         handleRespWithoutAuthAndNotify(
+-          (await r.get("/public/init_status")) as Resp<InitStatus>,
++          await readStartupState<InitStatus>("/public/init_status"),
+           (data) => setInitialized(data.initialized),
+           // (e) => setErr(err().concat(e)),
+         )
+diff --git a/src/pages/home/uploads/multipart.ts b/src/pages/home/uploads/multipart.ts
+index d7a8ada..095e94f 100644
+--- a/src/pages/home/uploads/multipart.ts
++++ b/src/pages/home/uploads/multipart.ts
+@@ -20,6 +20,7 @@ interface MultipartSnapshot {
+   size: number
+   chunk_size: number
+   total_chunks: number
++  max_concurrency?: number
+   received: [number, number][]
+   received_bytes: number
+   frontier: number
+@@ -148,6 +149,8 @@ export const MultipartUpload: Upload = async (
+   const uploadId = session.upload_id
+   const chunkSize = session.chunk_size
+   const total = session.total_chunks
++  const concurrency = session.max_concurrency === 1 ? 1 : INFLIGHT
++  const sequential = concurrency === 1
+   const chunkLen = (idx: number) =>
+     idx === total - 1 ? file.size - idx * chunkSize : chunkSize
+
+@@ -176,7 +179,8 @@ export const MultipartUpload: Upload = async (
+   const report = () => {
+     let inflight = 0
+     for (const v of Object.values(inflightLoaded)) inflight += v
+-    peakDone = Math.max(peakDone, Math.min(ackedBytes + inflight, file.size))
++    const done = sequential ? ackedBytes : ackedBytes + inflight
++    peakDone = Math.max(peakDone, Math.min(done, file.size))
+     setUpload("progress", ((peakDone / file.size) * 100) | 0)
+     const now = Date.now()
+     if (now - lastTime >= 1000) {
+@@ -211,7 +215,9 @@ export const MultipartUpload: Upload = async (
+       )
+       delete inflightLoaded[idx]
+       if (resp && resp.code === 200) {
+-        ackedBytes += chunkLen(idx)
++        ackedBytes = sequential
++          ? Math.max(ackedBytes, resp.data.received_bytes)
++          : ackedBytes + chunkLen(idx)
+         if (resp.data?.state === "completed") {
+           completedEarly = true
+         }
+@@ -221,7 +227,7 @@ export const MultipartUpload: Upload = async (
+       if (resp && resp.code !== 429 && resp.code !== 409) {
+         throw new Error(resp.message)
+       }
+-      if (!resp) {
++      if (!resp || (sequential && resp.code === 409)) {
+         // a rapid upload may have completed the session while this chunk was
+         // mid-flight; the early server response surfaces as a network error —
+         // ask the session before assuming the network actually failed
+@@ -230,11 +236,21 @@ export const MultipartUpload: Upload = async (
+         )
+         if (
+           (st?.code === 200 && st.data.state === "completed") ||
+-          st?.code === 404 // completed sessions are reaped after success
++          (!sequential && st?.code === 404) // Go reaps completed sessions
+         ) {
++          if (sequential && st?.code === 200) {
++            ackedBytes = file.size
++            report()
++          }
+           completedEarly = true
+           return
+         }
++        // The response may have been lost after Google Drive accepted the chunk.
++        if (sequential && st?.code === 200 && st.data.frontier > idx) {
++          ackedBytes = Math.max(ackedBytes, st.data.received_bytes)
++          report()
++          return
++        }
+         if (st?.code === 200 && st.data.state.startsWith("failed")) {
+           throw new Error(st.data.error || `upload failed (${st.data.state})`)
+         }
+@@ -272,7 +288,7 @@ export const MultipartUpload: Upload = async (
+     }
+   }
+   await Promise.all(
+-    Array.from({ length: Math.min(INFLIGHT, missing.length) || 1 }, worker),
++    Array.from({ length: Math.min(concurrency, missing.length) || 1 }, worker),
+   )
+   if (fatal) {
+     throw fatal

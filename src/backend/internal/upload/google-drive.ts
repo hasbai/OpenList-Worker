@@ -50,6 +50,7 @@ export function googleDriveSnapshot(s: GoogleDriveUpload): MultipartSnapshot {
     size: s.size,
     chunk_size: s.chunk_size,
     total_chunks: total,
+    max_concurrency: 1,
     received: frontier ? [[0, frontier - 1]] : [],
     received_bytes: completed ? s.size : frontier * s.chunk_size,
     frontier,
