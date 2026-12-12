@@ -374,4 +374,30 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     (await getGoogleDriveUpload(env, legacyChunk.data.upload_id, 0))!.url,
     /^enc:v2:/,
   )
+
+  const direct = () =>
+    request("init?direct=1", "POST", {
+      "File-Path": "/drive/direct.bin",
+      "Last-Modified": "789",
+      "X-File-Size": String(size),
+      "X-Chunk-Size": String(smallerChunkSize),
+      Origin: "https://openlist.example",
+    })
+  const opened = await direct()
+  assert.equal(opened.data.drive_url, sessionUrl)
+  const directId = opened.data.upload_id
+  const sync = () =>
+    request("complete?direct=1", "POST", {
+      "X-Upload-Id": directId,
+    })
+  googleOffset = smallerChunkSize + 123
+  assert.equal((await direct()).data.upload_id, directId)
+  const partial = await sync()
+  assert.equal(partial.data.drive_offset, googleOffset)
+  assert.equal(partial.data.frontier, 1)
+  assert.ok(!JSON.stringify(partial).includes(sessionUrl))
+  googleOffset = size
+  assert.equal((await sync()).data.state, "completed")
+  assert.equal((await sync()).data.drive_offset, size)
+  assert.equal((await getGoogleDriveUpload(env, directId, 0))!.url, "")
 })

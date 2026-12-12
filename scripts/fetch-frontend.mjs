@@ -127,7 +127,7 @@ function supportsWorkerSetup(src) {
   return hasStatus && hasRoute
 }
 
-function supportsMultipartConcurrency(src) {
+function supportsWorkerUploads(src) {
   const assets = path.join(src, "assets")
   if (!fs.existsSync(assets)) return false
   const uploadBundles = fs
@@ -137,7 +137,7 @@ function supportsMultipartConcurrency(src) {
     .filter((code) => code.includes("/fs/multipart/chunk"))
   return (
     uploadBundles.length > 0 &&
-    uploadBundles.every((code) => code.includes("max_concurrency"))
+    uploadBundles.every((code) => code.includes("max_concurrency") && code.includes("drive_url"))
   )
 }
 
@@ -331,9 +331,9 @@ function buildLocalRepo(repo, { patched = false } = {}) {
     env: { ...process.env, VITE_API_URL: "/" },
   })
   const dist = path.join(abs, "dist")
-  if (patched && !supportsMultipartConcurrency(dist)) {
+  if (patched && !supportsWorkerUploads(dist)) {
     throw new Error(
-      "Patched frontend bundles are missing multipart concurrency support",
+      "Patched frontend bundles are missing Worker direct upload support",
     )
   }
   replaceDist(dist, { patched })
@@ -387,9 +387,9 @@ async function fetchPublishedDist() {
       )
       return false
     }
-    if (!supportsMultipartConcurrency(src)) {
+    if (!supportsWorkerUploads(src)) {
       console.warn(
-        `  Published frontend ${version} lacks multipart concurrency support; building patched ${OFFICIAL_REPO_REF}`,
+        `  Published frontend ${version} lacks Worker direct upload support; building patched ${OFFICIAL_REPO_REF}`,
       )
       return false
     }
